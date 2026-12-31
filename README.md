@@ -51,6 +51,73 @@ S = SymmetryDetection(M);    R = SymmetryReduction(S)
 R.pnames, R.Embedding, R.InverseEmbedding
 ```
 
+All functions must be out-of-place, i.e. `f(u,p,t)` for an `ODEProblem` can be used directly. An in-place function `f!(du,u,p,t)` can be passed as `(u,θ,t)->(du = similar(u);  f!(du,u,θ,t);  du)`.
+
+### Example: Lotka-Volterra model where only the prey is observed
+
+```julia
+using SymIdent, OrdinaryDiffEq
+
+lotka(u,θ,t) = [θ[1]*u[1] - θ[2]*u[1]*u[2],  θ[3]*u[1]*u[2] - θ[4]*u[2]]
+initial(θ) = [θ[5], θ[6]]
+observe(u,θ,t) = u[1]
+names = ["α","β","δ","γ","x0","y0"]
+
+S = SymmetryDetection(StructuralModel(lotka, observe, initial; pnames=names))
+```
+```
+SymmetryDetection: rank 5 / 6 (proven), 1 non-identifiable direction
+  scaling (exact):  ξ(β) = β,  ξ(y0) = -y0
+```
+
+The absolute number of predators cannot be determined, i.e. doubling `β` and halving `y0` leads to the same solution for the prey:
+
+```julia
+predict(θ) = [observe(u,θ,0) for u in solve(ODEProblem(lotka, initial(θ), (0.0,10.0), θ), Tsit5(); saveat=0.1, abstol=1e-10, reltol=1e-10).u]
+θ = [1.5, 1.0, 0.8, 3.0, 1.0, 0.5]
+maximum(abs, predict(θ) - predict(θ .* [1,2,1,1,1,1/2])) < 1e-8 # true
+```
+
+Candidate measurements can be compared before performing an experiment. Here, the sum of both populations is already sufficient, whereas their ratio is not:
+
+```julia
+IsIdentifiable(SymmetryDetection(StructuralModel(lotka, (u,θ,t)->u[1]+u[2], initial; pnames=names))) # true
+IsIdentifiable(SymmetryDetection(StructuralModel(lotka, (u,θ,t)->u[2]/u[1], initial; pnames=names))) # false
+```
+
+### Example: Plasma concentration after an oral dose
+
+A dose of 100 is absorbed with rate `ka` and bioavailability `F`, and eliminated with clearance `CL` from the volume `V`:
+
+```julia
+pk(u,θ,t) = ((ka, CL, V, F) = θ;  [-ka*u[1],  ka*u[1] - CL/V*u[2]])
+M = StructuralModel(pk, (u,θ,t)->u[2]/θ[3], θ->[100*θ[4], 0]; pnames=["ka","CL","V","F"], statenames=["gut","plasma"])
+
+S = DiscreteSymmetries(SymmetryDetection(M))
+```
+```
+SymmetryDetection: rank 3 / 4 (proven), 1 non-identifiable direction
+  scaling (exact):  ξ(CL) = CL,  ξ(V) = V,  ξ(F) = F
+  Discrete symmetries:
+    (exact)  ka ↦ CL / V,  V ↦ CL / ka
+```
+
+`CL`, `V` and `F` can only be determined relative to each other. In addition, the rates of absorption and elimination can be exchanged, which is known as flip-flop kinetics:
+
+```julia
+EquivalentParameters(S, [1.0, 5.0, 25.0, 0.8]) # [[0.2, 5.0, 5.0, 0.8]]
+```
+
+Both ambiguities are resolved by an additional intravenous dose:
+
+```julia
+DiscreteSymmetries(SymmetryDetection(M; events=[(var="plasma", time=24, value=50, method="add")]))
+```
+```
+SymmetryDetection: rank 4 / 4 (proven), locally identifiable
+  No discrete symmetries
+```
+
 ## Names of the reduced parameters
 
 New parameters are named by their formula, e.g. `A0*s` or `a + b`. Parameters which result from curved symmetries are instead called `q_1`, `q_2`, ... because their formulas are typically long. Their definitions are displayed with the result of `SymmetryReduction(S)`, stored in its field `InverseEmbeddingExpr`, and logged by `SymmetryReduction(DM, S)`:
