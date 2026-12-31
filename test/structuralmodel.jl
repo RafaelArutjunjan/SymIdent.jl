@@ -64,6 +64,21 @@ ED = DiscreteSymmetries(E)
 SC = SymmetryDetection(StructuralModel((x,θ)->(θ[1]^2-θ[1])*x; pnames=[:a]); mode=:global)
 @test IsIdentifiable(SC) === false && only(EquivalentParameters(SC, [0.3])) ≈ [0.7] && isempty(EquivalentParameters(SC, [2.]))
 
+# Discrete symmetries must refer to the original parameters, also if there are continuous symmetries. Here, B(t) for A → B → ∅ with rates k1, k2 is known analytically
+Bateman(t, k1, k2, A0) = A0*k1/(k2-k1)*(exp(-k1*t) - exp(-k2*t))
+Chain(K1, K2) = (u,θ,t) -> [-K1(θ)*u[1], K1(θ)*u[1] - K2(θ)*u[2]]
+for (K1, K2, A0, scale, names, θ, changes) in (
+            (θ->θ[1], θ->θ[2]/θ[3], θ->100*θ[4], θ->1/θ[3], ["ka","CL","V","F"], [1.0,5.0,25.0,0.8], [1,3]), # scaling, flip-flop kinetics
+            (θ->θ[1]*θ[2], θ->θ[3], θ->θ[4]*θ[5], θ->1, ["a","b","k2","A0","s"], [0.5,0.2,0.9,2.0,3.0], nothing), # two scalings
+            (θ->θ[1]+θ[2], θ->θ[3], θ->θ[4], θ->1, ["k1","k0","k2","A0"], [0.5,0.2,0.9,2.0], nothing), # translation
+            (θ->θ[1], θ->θ[2], θ->θ[3], θ->θ[4], ["p2","p1","p4","p3"], [1.0,2.0,3.0,4.0], [1,2,4])) # names coincide with internal ones
+    SK = SymmetryDetection(StructuralModel(Chain(K1, K2), (u,θ,t)->scale(θ)*u[2], θ->[A0(θ), 0.0]; pnames=names); mode=:global)
+    y(θ) = [scale(θ)*Bateman(t, K1(θ), K2(θ), A0(θ)) for t in 0.5:0.5:10]
+    @test !isempty(SK.symmetries) && length(SK.discrete) == 1 && (isnothing(changes) || SK.discrete[1].changes == changes)
+    E = only(EquivalentParameters(SK, θ))
+    @test y(E) ≈ y(θ) && !(E ≈ θ) && K1(E) ≈ K2(θ)
+end
+
 # Only parameters from curved symmetries receive short names, which must not coincide with existing ones
 RS = SymmetryReduction(SymmetryDetection(StructuralModel((x,θ)->θ[1]*θ[2]*(θ[3]+θ[4])*x + θ[5]*θ[1]; pnames=["a","q_1","c","d","e"])))
 @test Set(RS.pnames) == Set([:q_2, Symbol("a*e")]) && length(RS.InverseEmbeddingExpr) == 2

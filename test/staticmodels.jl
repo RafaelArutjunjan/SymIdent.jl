@@ -26,6 +26,10 @@ SQ = SymmetryDetection(Quad; design=:data)
 DM3 = DataModel(DataSet([1. 2; 3 1; 2 5; 0.5 1], rand(4,2), 0.1ones(4,2)), (y,x,θ)->(y[1] = θ[1]*x[1] + θ[2]*x[2];  y[2] = θ[2]*θ[3]*θ[4]*x[1];  nothing), [1.,2,3,4], true)
 @test SymmetryDetection(DM3).rank == 3
 @test SymmetryDetection(DM3; design=:data).rank == 3
+# Discrete symmetries are also checked numerically
+DM4 = DataModel(DataSet([1. 2; 3 1; 2 5; 0.5 1], rand(4,2), 0.1ones(4,2)), (y,x,θ)->(y[1] = (θ[1]+θ[2])*x[1];  y[2] = θ[1]*θ[2]*x[2];  nothing), [1.,2.], true)
+S4 = SymmetryDetection(DM4; mode=:global)
+@test isempty(S4.symmetries) && only(EquivalentParameters(S4, [1.,2.])) ≈ [2,1]
 
 # Custom model where the predictions depend on all x-values together
 Custom = ModelMap((x,θ)->θ[1].*x .+ θ[2]*θ[3]*sum(x), (1,1,3); IsCustom=true)

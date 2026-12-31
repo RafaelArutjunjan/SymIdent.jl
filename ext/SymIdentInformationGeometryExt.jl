@@ -155,7 +155,14 @@ _OnlyModelParams(::AbstractConditionGrid, X::AbstractVector) = X
 _Jacobian(DM::AbstractNonConditionGrid, θ::AbstractVector) = EmbeddingMatrix(DM, _OnlyModelParams(DM, θ))
 _Jacobian(CG::AbstractConditionGrid, θ::AbstractVector) = reduce(vcat, [(T = Trafos(CG)[i];  DM = Conditions(CG)[i];
         _Jacobian(DM, T(θ)) * InformationGeometry.GetJac(Val(:ForwardDiff), x->_OnlyModelParams(DM, T(x)))(θ)) for i in eachindex(Conditions(CG))])
+_Predictions(DM::AbstractNonConditionGrid, θ::AbstractVector) = EmbeddingMap(Data(DM), _Model(DM), _OnlyModelParams(DM, θ))
+_Predictions(CG::AbstractConditionGrid, θ::AbstractVector) = reduce(vcat, [_Predictions(DM, T(θ)) for (DM, T) in zip(Conditions(CG), Trafos(CG))])
 function _VerifySymmetries(DM::AbstractDataModel, S::SymmetryDetection, θ::AbstractVector; tol::Real=1e-3)
+    for E in (isempty(S.discrete) ? [] : EquivalentParameters(S, θ))
+        y, ynew = _Predictions(DM, θ), _Predictions(DM, E);    all(isfinite, ynew) || continue
+        maximum(abs, ynew .- y) ≤ tol * maximum(abs, y) + 1e-10 ||
+            throw(ErrorException("Predictions of the model differ between $θ and $E, i.e. a detected discrete symmetry appears to be incorrect. Use verify=false to ignore this."))
+    end
     isempty(S.symmetries) && return
     J = _Jacobian(DM, θ)
     for X in S

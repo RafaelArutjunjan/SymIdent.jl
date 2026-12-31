@@ -3,7 +3,25 @@
 const RJSON = PythonCall.pynew()
 function __init__()
     PythonCall.pycopy!(RJSON, pyimport("symident.rjson"))
+    PythonCall.pycopy!(SECTIONREDUCTION, pyexec(@NamedTuple{section_reduction::Py}, SECTIONCODE, Main).section_reduction)
 end
+
+# Repeats the reduction which symident performs internally before the global analysis (see `rjson._global` and `Symmetries._reduced_detection`)
+const SECTIONREDUCTION = PythonCall.pynew()
+const SECTIONCODE = """
+def section_reduction(obj, env):
+    import json, warnings
+    from symident import api, rjson, state
+    raw = json.loads(obj)
+    kw = rjson.kwargs_of(raw["spec"])
+    model = api.Model(kw["f"], kw["g"], trafo=kw.get("trafo"), conditions=kw.get("conditions"), events=kw.get("events"),
+        inputs=kw.get("forcings") or (), unknown_inputs=kw.get("unknown_inputs") or (), known_inputs=kw.get("known_inputs") or (),
+        fixed=kw.get("fixed") or (), parameters=kw.get("parameters") or (), reactions=kw.get("reactions"),
+        totals=kw.get("totals"), regimes=kw.get("regimes"))
+    with rjson._context(env), warnings.catch_warnings(), state.options(section_charts=True):
+        warnings.simplefilter("ignore")
+        return rjson._dumps(api.reduce(api.Symmetries(raw, model), check=False).to_dict())
+"""
 
 # Path to msolve and its libraries is only set during the call
 function MsolveEnv()

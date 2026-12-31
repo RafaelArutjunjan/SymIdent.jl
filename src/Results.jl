@@ -65,9 +65,52 @@ function Symmetry(M::StructuralModel, D::Dict{String,Any})
     ξ = isnothing(G) || !get(D, "explicit", true) ? nothing : _EvalComponents(M, something(get(D, "display", nothing), G), zeros(Num, length(M.pnames)))
     Symmetry(Symbol(something(get(D, "kind", nothing), :unknown)), Symbol(something(get(D, "level", nothing), :unknown)), support, ξ, D)
 end
-function DiscreteSymmetry(M::StructuralModel, D::Dict{String,Any})
-    DiscreteSymmetry(Symbol(D["level"]), sort!(AliasIndex.(D["changes"])), _EvalComponents(M, D["map"], Num[SymVar(name) for name in M.pnames]), D)
+function DiscreteSymmetry(M::StructuralModel, D::Dict{String,Any}, Blocks::AbstractVector=[])
+    Vars = Dict{Symbol,Num}(Symbol(:p, i) => SymVar("p$i") for i in eachindex(M.pnames));    New = LiftMap(D["map"], Blocks, Vars)
+    # Names of parameters might coincide with aliases
+    ToNames(ex) = EvalSymident(SymidentString(ex), ParamVars(M))
+    changes = [i for i in eachindex(M.pnames) if !_IsZero(New[Symbol(:p, i)] - Vars[Symbol(:p, i)])]
+    DiscreteSymmetry(Symbol(D["level"]), changes, Num[i ∈ changes ? ToNames(New[Symbol(:p, i)]) : SymVar(M.pnames[i]) for i in eachindex(M.pnames)], D)
 end
+
+# If there are also continuous symmetries, symident determines the discrete symmetries of the reduced model where some parameters are eliminated.
+# To obtain a map of the original parameters, the reduction must be undone block by block.
+function LiftMap(Map::AbstractDict, Blocks::AbstractVector, Vars::Dict{Symbol,Num})
+    Stages = [Dict{Symbol,Any}(Vars)]
+    foreach(B -> push!(Stages, ParameterFormulas([B], Stages[end])), Blocks)
+    New = merge(Stages[end], Dict{Symbol,Any}(Symbol(k) => EvalSymident(v, Stages[end]) for (k, v) in Map))
+    for (B, Old) in Iterators.reverse(zip(Blocks, Stages[1:end-1]))
+        New = UndoBlock(B, New, Old)
+    end;    New
+end
+# Eliminated parameters retain their old values and the remaining ones are determined such that the new parameters of the block have the given values.
+# If this is not possible in closed form, the eliminated parameters are instead set to the constants which are used by symident.
+function UndoBlock(B::AbstractDict, New::AbstractDict{Symbol}, Old::AbstractDict{Symbol})
+    Get(key) = Dict(Symbol(k) => ParseSymident(string(v)) for (k, v) in something(get(B, key, nothing), Dict()))
+    Eqs, Pins = Get("new_parameters"), Get("pins");    Pinned = Dict{Symbol,Any}(k => EvalSymident(ex, New) for (k, ex) in Pins)
+    Held = [k for (k, ex) in Pins if isempty(FreeSymbols(ex))]
+    Known = merge(New, Dict{Symbol,Any}(k => Old[k] for k in Held));    Unknown = setdiff(union(keys(Pins), map(FreeSymbols, values(Eqs))...), Held)
+    Open = Dict{Symbol,Any}(Eqs)
+    while !isempty(Open)
+        found = nothing
+        for (k, ex) in Open
+            U = FreeSymbols(ex) ∩ Unknown;    length(U) == 1 || continue
+            val = SolveAffine(ex, only(U), New[k], Known);    isnothing(val) && continue
+            found = (k, only(U), val);    break
+        end
+        isnothing(found) && return merge(New, Pinned)
+        k, u, val = found;    delete!(Open, k);    Known[u] = val;    setdiff!(Unknown, [u])
+    end
+    isempty(Unknown) ? Known : merge(New, Pinned)
+end
+# Solves ex(u) = rhs for u if ex is affine in u
+function SolveAffine(ex, u::Symbol, rhs, Known::AbstractDict{Symbol})
+    X = SymVar("unknown_");    F = EvalSymident(ex, merge(Known, Dict{Symbol,Any}(u => X)))
+    slope = Symbolics.simplify(Symbolics.derivative(F, X));    any(isequal(Symbolics.unwrap(X)), Symbolics.get_variables(slope)) && return nothing
+    _Simplify((rhs - Symbolics.substitute(F, Dict(X => 0))) / slope)
+end
+_Simplify(ex) = Num(Symbolics.simplify_fractions(Symbolics.unwrap(Num(ex))))
+_IsZero(ex) = isequal(Symbolics.value(_Simplify(ex)), 0)
 # Unspecified components keep given defaults
 function _EvalComponents(M::StructuralModel, D::AbstractDict, Res::Vector{Num})
     Vars = ParamVars(M)
@@ -94,8 +137,13 @@ function SymmetryDetection(M::StructuralModel, Raw::Dict{String,Any}, mode::Symb
         @warn "symident: " * InsertNames(W, AliasDict(M))
     end
     # Ignore maps whose image always lies outside of the domain, e.g. changes of the sign of positive parameters
-    discrete = something(get(Raw, "discrete_symmetries", nothing), [])
-    SymmetryDetection(M, Symmetry[Symmetry(M, D) for D in Raw["symmetries"]], DiscreteSymmetry[DiscreteSymmetry(M, D) for D in discrete if get(D, "preserves_domain", nothing) !== false],
+    discrete = filter(D -> get(D, "preserves_domain", nothing) !== false, something(get(Raw, "discrete_symmetries", nothing), []))
+    Blocks = isempty(discrete) ? [] : DiscreteBlocks(M, Raw)
+    if isnothing(Blocks)
+        @warn "Discrete symmetries exist but could not be expressed in terms of the original parameters."
+        discrete = []
+    end
+    SymmetryDetection(M, Symmetry[Symmetry(M, D) for D in Raw["symmetries"]], DiscreteSymmetry[DiscreteSymmetry(M, D, Blocks) for D in discrete],
             AbsentParams(M), Raw["rank"], Symbol(Raw["info"]["rank_status"]["status"]), mode, Raw)
 end
 
@@ -117,10 +165,21 @@ function DiscreteSymmetries(S::SymmetryDetection; options...)
 end
 const GLOBALOPTIONS = (:order, :points, :memory, :experiments, :msolve_work, :msolve_terms, :search_entries, :elimination_terms)
 
+# Blocks of the reduction which was used for the global analysis, `nothing` if this cannot be determined
+function DiscreteBlocks(M::StructuralModel, Raw::AbstractDict)
+    section = get(something(get(Raw["info"]["discrete"], "reduced", nothing), Dict()), "section", nothing)
+    if isnothing(section)
+        return isempty(Raw["symmetries"]) && all(D -> all(k -> occursin(r"^p\d+$", k), keys(D["map"])), Raw["discrete_symmetries"]) ? [] : nothing
+    end
+    Red = _Parse(CallPython(SECTIONREDUCTION, M, Raw["json"]))
+    Red["trafo"] == section ? Red["blocks"] : nothing
+end
+
 _DiscreteCount(Raw::AbstractDict) = get(something(get(Raw["info"], "discrete", nothing), Dict()), "count", nothing)
 
 function _Detect(M::StructuralModel, spec::Dict{String,Any})
-    Run(spec) = _Parse(CallPython(RJSON.detect_json, M, JSON.json(spec)))
+    # Choices made by symident depend on the order of names in its result, which is not preserved by `Dict`. Therefore, the original string is kept for subsequent calls.
+    Run(spec) = (str = CallPython(RJSON.detect_json, M, JSON.json(spec));  merge!(_Parse(str), Dict{String,Any}("json" => str)))
     (spec["mode"] === :global && !IsODE(M)) || return Run(spec)
     # Global analysis of symident 0.19 fails for unobserved states and for known inputs in non-rational functions. Since the model is typically analytic,
     # a single independent variable can equivalently be represented by the time.
@@ -204,16 +263,12 @@ end
 """
     EquivalentParameters(S::SymmetryDetection, θ::AbstractVector{<:Number}) -> Vector{Vector}
 Images of the parameter configuration `θ` under all discrete symmetries, which lead to the same predictions and satisfy the positivity of the parameters. Requires `mode=:global`.
+If there are also continuous symmetries, only a single representative is given for each image, where as many parameters as possible retain their values.
 """
 function EquivalentParameters(S::SymmetryDetection, θ::AbstractVector{<:Number})
     S.mode === :global || throw(ArgumentError("Discrete symmetries are only determined for mode=:global."))
-    Vars = _Values(S.Model, θ)
-    Images = map(S.discrete) do D
-        Res = float.(collect(θ))
-        for (key, val) in D.Raw["map"]
-            Res[AliasIndex(key)] = EvalSymident(val, Vars)
-        end;    Res
-    end
+    length(θ) == length(S.Model.pnames) || throw(DimensionMismatch("Expected $(length(S.Model.pnames)) parameters, got $(length(θ))."))
+    Images = [_Build(D.map, SymVar.(S.Model.pnames))(float.(collect(θ))) for D in S.discrete]
     # Some symmetries only apply in parts of the parameter space
     Pos = S.Model.positive isa Bool ? (S.Model.positive ? eachindex(θ) : Int[]) : AliasIndex.(S.Model.positive)
     filter(X -> all(i -> X[i] > 0 || θ[i] ≤ 0, Pos), Images)
@@ -257,7 +312,7 @@ function SymmetryReduction(S::SymmetryDetection, values::AbstractVector{<:Number
     Args = Dict{String,Any}(string(k) => v for (k, v) in kwargs)
     isempty(fixed) || (Args["fixed"] = ToAlias(M.pnames, fixed))
     Raw = isempty(S.symmetries) ? Dict{String,Any}("trafo" => Dict{String,Any}(), "blocks" => [], "remaining" => [], "warnings" => []) :
-                _Parse(CallPython(RJSON.reduce_json, M, JSON.json(S.Raw), JSON.json(Args)))
+                _Parse(CallPython(RJSON.reduce_json, M, S.Raw["json"], JSON.json(Args)))
     for W in Raw["warnings"]
         @warn "symident: " * InsertNames(W, AliasDict(M))
     end
