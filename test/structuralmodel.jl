@@ -1,0 +1,87 @@
+using SymIdent, Test, Symbolics, LinearAlgebra
+using SymIdent: SymidentString, EvalSymident, SymVar
+
+a, b = SymVar("a"), SymVar("b")
+# Translated expressions must evaluate to same value
+for F in ((a,b)->2a*b, (a,b)->-a/(b+1/3), (a,b)->a^0.5 + b^2, (a,b)->exp10(-a)*log1p(b), (a,b)->ifelse(a < b, a, b), (a,b)->0.1a - 1e-7b, (a,b)->sqrt(a)*tanh(b)^3, (a,b)->abs2(a)+inv(b))
+    @test EvalSymident(SymidentString(F(a,b)), Dict(:a=>0.7, :b=>1.9)) ≈ F(0.7, 1.9)
+end
+@test SymidentString(1/3) == "(1/3)"
+@test_throws ArgumentError EvalSymident("run(a)", Dict(:a=>1))
+
+# A → B with exchange symmetry of rates and scaling
+rhs(u,θ,t) = [-θ[1]*u[1], θ[1]*u[1] - θ[2]*u[2]]
+M = StructuralModel(rhs, (u,θ,t)->θ[4]*u[2], θ->[θ[3], 0.0]; pnames=["k1", "log(k2)", "A0", "s"])
+S = SymmetryDetection(M; mode=:global)
+@test S.rank == 3 && length(S) == 1 && S[1].kind === :scaling && S[1].level === :exact && S[1].support == [3,4]
+@test IsIdentifiable(S) === false
+@test Generator(S, [1.,2,3,4])[:,1] ≈ [0,0,3,-4]
+@test only(EquivalentParameters(S, [1.,2,3,4])) ≈ [2,1,3,2]
+@test occursin("ξ(A0) = A0", sprint(show, MIME("text/plain"), S)) && !occursin("var", sprint(show, MIME("text/plain"), S))
+
+R = SymmetryReduction(S)
+@test R.pnames == [:k1, Symbol("log(k2)"), Symbol("A0*s")]
+@test R.InverseEmbedding(R.Embedding([1.,2,12])) ≈ [1,2,12]
+@test R.Embedding([1.,2,12])[3]*R.Embedding([1.,2,12])[4] ≈ 12
+@test_throws DimensionMismatch R.Embedding([1.,2])
+# Choose which parameter is eliminated
+RF = SymmetryReduction(S, [1.,2,3,4]; fixed=["s"])
+@test RF.pnames == [:k1, Symbol("log(k2)"), :A0] && RF.Embedding([1.,2,3]) == [1,2,3,4] && RF.InverseEmbedding([1.,2,3,4]) == [1,2,3]
+
+# Known parameters
+@test IsIdentifiable(SymmetryDetection(StructuralModel(rhs, (u,θ,t)->θ[4]*u[2], θ->[θ[3], 0.0]; pnames=["k1", "k2", "A0", "s"], fixed=["s"]))) === true
+@test IsIdentifiable(SymmetryDetection(StructuralModel(rhs, (u,θ,t)->θ[4]*u[2], θ->[θ[3], 0.0]; pnames=["k1", "k2", "A0", "s"], fixed=["s"]); mode=:global)) === false
+
+# Events with known dose allow for identification of scale
+E = SymmetryDetection(M; events=[(var=:u1, time=1, value=2, method="add")])
+@test IsIdentifiable(E)
+@test_throws ArgumentError SymmetryDetection(M; events=[(var=:nonexistent, time=1, value=2)])
+
+@test_throws ArgumentError SymmetryDetection(M; cores=4)
+@test_throws ArgumentError SymmetryDetection(M; nonexistent=4)
+@test_throws ArgumentError StructuralModel((x,θ)->(x > 0 ? θ[1] : θ[2]); pnames=["a","b"])
+
+# Non-ODE model, one parameter does not occur
+S2 = SymmetryDetection(StructuralModel((x,θ)->(θ[1]+θ[2])*x[1] + θ[3]*exp(-x[2]); pnames=[:a,:b,:c,:unused], xdim=2))
+@test S2.rank == 2 && S2.absent == [4] && length(S2) == 1 && S2[1].kind === :translation
+@test !IsIdentifiable(S2)
+R2 = SymmetryReduction(S2, [1,2,3,4.])
+@test R2.pnames == [Symbol("a + b"), :c] && R2.Embedding(R2.InverseEmbedding([1,2,3,4.]))[4] == 4
+
+# Changes of sign are not possible for positive parameters
+@test IsIdentifiable(SymmetryDetection(StructuralModel((x,θ)->θ[1]^2*x; pnames=[:a]); mode=:global)) === true
+@test IsIdentifiable(SymmetryDetection(StructuralModel((x,θ)->θ[1]^2*x; pnames=[:a], positive=false); mode=:global)) === false
+# Continue local analysis, where fixed parameters, events and options are retained
+SL = SymmetryDetection(M);    SD = DiscreteSymmetries(SL)
+@test SL.mode === :local && isempty(SL.discrete) && SD.mode === :global && SD.rank == 3 && length(SD) == 1
+@test EquivalentParameters(SD, [1.,2,3,4]) ≈ EquivalentParameters(S, [1.,2,3,4])
+# Exchange of rates is still possible for known dose
+ED = DiscreteSymmetries(E)
+@test isempty(ED.symmetries) && IsIdentifiable(ED) === false && only(EquivalentParameters(ED, [1.,2,3,4])) ≈ [2,1,3,2]
+@test IsIdentifiable(DiscreteSymmetries(SymmetryDetection(StructuralModel((x,θ)->θ[1]*exp(-θ[2]*x)+θ[3]*exp(-θ[4]*x); pnames=["a","b","c","d"]); verify=false); points=2)) === false
+@test_throws ArgumentError DiscreteSymmetries(SL; nonexistent=1)
+# Symmetry a ↦ 1-a only applies for a < 1
+SC = SymmetryDetection(StructuralModel((x,θ)->(θ[1]^2-θ[1])*x; pnames=[:a]); mode=:global)
+@test IsIdentifiable(SC) === false && only(EquivalentParameters(SC, [0.3])) ≈ [0.7] && isempty(EquivalentParameters(SC, [2.]))
+
+# Only parameters from curved symmetries receive short names, which must not coincide with existing ones
+RS = SymmetryReduction(SymmetryDetection(StructuralModel((x,θ)->θ[1]*θ[2]*(θ[3]+θ[4])*x + θ[5]*θ[1]; pnames=["a","q_1","c","d","e"])))
+@test Set(RS.pnames) == Set([:q_2, Symbol("a*e")]) && length(RS.InverseEmbeddingExpr) == 2
+@test occursin("where\n  q_2 = ", sprint(show, MIME("text/plain"), RS)) && !occursin("where", sprint(show, MIME("text/plain"), R))
+
+# New parameters must be invariant under all symmetries, also if these are eliminated successively in multiple blocks
+Binding(u,θ,t) = (v = θ[1]*u[1]*u[2] - θ[2]*u[3];  [-v, -v, v])
+Cascade(u,θ,t) = [θ[1] + θ[2]*θ[6] - (θ[3]+θ[4])*u[1], θ[3]*u[1] - θ[5]*u[2]]
+for (Mod, blocks) in ((StructuralModel(Binding, (u,θ,t)->θ[5]*u[3], θ->[θ[3],θ[4],0.0]; pnames=["kon","koff","L0","R0","s"]), 2),
+                (StructuralModel((u,θ,t)->[-θ[1]*θ[2]*θ[3]*u[1]], (u,θ,t)->θ[4]*θ[5]*u[1], θ->[θ[6]+θ[7]]; pnames=["a","b","c","d","e","f","g"]), 3),
+                (StructuralModel(Cascade, (u,θ,t)->θ[7]*u[2], θ->[0.0, 0.0]; pnames=["kb","kin","k1","kl","k2","dose","s"]), 2),
+                (StructuralModel((x,θ)->θ[1]*θ[2]*(θ[3]+θ[4])*x + θ[5]*θ[1]; pnames=["a","b","c","d","e"]), 2))
+    S = SymmetryDetection(Mod);    R = SymmetryReduction(S)
+    θ = [0.7, 1.3, 0.4, 2.1, 0.9, 1.7, 0.6][1:length(Mod.pnames)];    ϑ = R.InverseEmbedding(θ)
+    @test R.remaining == 0 && length(R.Raw["blocks"]) ≥ blocks && length(ϑ) == S.rank
+    @test R.InverseEmbedding(R.Embedding(ϑ)) ≈ ϑ
+    @test allunique(R.pnames) && SymIdent._Build(R.InverseEmbeddingExpr, SymVar.(Mod.pnames))(θ) ≈ ϑ
+    for ξ in eachcol(Generator(S, θ))
+        @test norm(R.InverseEmbedding(θ .+ 1e-5ξ) .- R.InverseEmbedding(θ .- 1e-5ξ)) < 1e-8*norm(ξ)
+    end
+end

@@ -1,0 +1,336 @@
+"""
+Generator `X = Σᵢ ξᵢ(θ) ∂ᵢ` of a continuous symmetry, i.e. a direction in parameter space along which the predictions of the model do not change.
+
+* `kind`: e.g. `:scaling`, `:translation`, `:curved`
+* `level`: `:exact` if proven over the rational numbers
+* `ξ`: vector of components, one for each parameter. `nothing` if no closed form was found, see `support` for the affected parameters.
+"""
+struct Symmetry
+    kind::Symbol
+    level::Symbol
+    support::Vector{Int}
+    ξ::Union{Nothing,Vector{Num}}
+    Raw::Dict{String,Any}
+end
+
+"""
+Discrete symmetry `θ ↦ map(θ)` such as an exchange of two rates, which leaves the predictions of the model unchanged.
+"""
+struct DiscreteSymmetry
+    level::Symbol
+    changes::Vector{Int}
+    map::Vector{Num}
+    Raw::Dict{String,Any}
+end
+
+"""
+    SymmetryDetection(M::StructuralModel; mode::Symbol=:local, control=nothing, global_options=nothing, options...)
+    SymmetryDetection(DM::AbstractDataModel; design::Symbol=:generic, errormodel::Bool=true, verify::Bool=true, kwargs...)
+Determines all symmetries of the parameters which leave the predictions of a model unchanged.
+The parameters are locally structurally identifiable if and only if there are no continuous symmetries.
+
+The result is independent of the recorded values and their uncertainties, and does not take into account any priors.
+
+Kwargs:
+* `mode=:global` also determines discrete symmetries, i.e. whether multiple isolated parameter configurations lead to the same predictions.
+  This has no time limit and can take many minutes. The effort can be restricted e.g. via `global_options=(msolve_work=1e8,)`.
+* `events`: vector of `NamedTuple`s such as `(var=:u2, time=1, value="k1+3", method="add")` which describe instantaneous changes of a state at a given time, where `method`
+  is one of `"replace"`, `"add"` and `"multiply"`. States are specified by their name or index. Instead of `time`, a condition `root="u1-k2"` can be given.
+* `options` are passed on to the detection by symident, e.g. `scalings_only=true` or `equilibrate=true` for models which start in steady state.
+
+Kwargs for objects from `InformationGeometry.jl`:
+* `design=:generic` assumes that the model is observed for arbitrary values of the independent variable.
+  `design=:data` instead only takes into account the values contained in the data, which is only possible for non-ODE models.
+* `errormodel=true` also includes error parameters, where the uncertainty is treated as an additional observable.
+* `verify=true` numerically checks the symbolic representation of the model as well as the detected symmetries.
+
+See also [`SymmetryReduction`](@ref), [`DiscreteSymmetries`](@ref), [`EquivalentParameters`](@ref).
+"""
+struct SymmetryDetection
+    Model::StructuralModel
+    symmetries::Vector{Symmetry}
+    discrete::Vector{DiscreteSymmetry}
+    absent::Vector{Int} # parameters which do not occur in the model
+    rank::Int
+    rankstatus::Symbol
+    mode::Symbol
+    Raw::Dict{String,Any}
+end
+
+ParamVars(M::StructuralModel) = Dict{Symbol,Num}(Symbol(:p, i) => SymVar(name) for (i, name) in enumerate(M.pnames))
+AliasIndex(S::StringOrSymb) = parse(Int, match(r"^p(\d+)$", string(S))[1])
+
+function Symmetry(M::StructuralModel, D::Dict{String,Any})
+    G = D["generator"];    support = sort!(AliasIndex.(isnothing(D["support"]) ? collect(keys(something(G, Dict()))) : D["support"]))
+    ξ = isnothing(G) || !get(D, "explicit", true) ? nothing : _EvalComponents(M, something(get(D, "display", nothing), G), zeros(Num, length(M.pnames)))
+    Symmetry(Symbol(something(get(D, "kind", nothing), :unknown)), Symbol(something(get(D, "level", nothing), :unknown)), support, ξ, D)
+end
+function DiscreteSymmetry(M::StructuralModel, D::Dict{String,Any})
+    DiscreteSymmetry(Symbol(D["level"]), sort!(AliasIndex.(D["changes"])), _EvalComponents(M, D["map"], Num[SymVar(name) for name in M.pnames]), D)
+end
+# Unspecified components keep given defaults
+function _EvalComponents(M::StructuralModel, D::AbstractDict, Res::Vector{Num})
+    Vars = ParamVars(M)
+    for (key, val) in D
+        Res[AliasIndex(key)] = EvalSymident(val, Vars)
+    end;    Res
+end
+
+function SymmetryDetection(M::StructuralModel; mode::Symbol=:local, events=nothing, options...)
+    mode ∈ (:local, :global) || throw(ArgumentError("mode must be :local or :global, got $mode."))
+    # Parallelization in symident forks the current process, which would be Julia here
+    get(options, :cores, 1) == 1 || throw(ArgumentError("Only cores=1 is supported since symident is executed within the Julia process."))
+    absent = AbsentParams(M);    spec = merge!(ModelSpec(M), Dict{String,Any}("mode" => mode, "reconstruct" => true), Dict{String,Any}(string(k) => v for (k, v) in options))
+    isnothing(events) || (spec["events"] = [TranslateEvent(M, E) for E in events])
+    unknown = setdiff(keys(options), Symbol.(pyconvert(Vector{String}, pylist(RJSON.DETECT_ARGS))), (:cores, :control, :global_options, :gauge_preference))
+    isempty(unknown) || throw(ArgumentError("Unknown options for symident: $(join(unknown, ", "))."))
+    if length(absent) == length(M.pnames)
+        return SymmetryDetection(M, Symmetry[], DiscreteSymmetry[], absent, 0, :proven, mode, Dict{String,Any}())
+    end
+    SymmetryDetection(M, _Detect(M, spec), mode)
+end
+function SymmetryDetection(M::StructuralModel, Raw::Dict{String,Any}, mode::Symbol)
+    for W in Raw["warnings"]
+        @warn "symident: " * InsertNames(W, AliasDict(M))
+    end
+    # Ignore maps whose image always lies outside of the domain, e.g. changes of the sign of positive parameters
+    discrete = something(get(Raw, "discrete_symmetries", nothing), [])
+    SymmetryDetection(M, Symmetry[Symmetry(M, D) for D in Raw["symmetries"]], DiscreteSymmetry[DiscreteSymmetry(M, D) for D in discrete if get(D, "preserves_domain", nothing) !== false],
+            AbsentParams(M), Raw["rank"], Symbol(Raw["info"]["rank_status"]["status"]), mode, Raw)
+end
+
+"""
+    DiscreteSymmetries(S::SymmetryDetection; options...) -> SymmetryDetection
+Continues a local analysis with the global analysis, which determines discrete symmetries, i.e. whether multiple isolated parameter configurations lead to the same predictions.
+The result is equivalent to `mode=:global` in [`SymmetryDetection`](@ref), where all previous settings such as `events` are retained.
+The symmetries are contained in the field `discrete`, see also [`EquivalentParameters`](@ref).
+
+This has no time limit and can take many minutes. The effort can be restricted via the `options`, which are passed on to symident:
+`order`, `points`, `memory`, `experiments`, `msolve_work`, `msolve_terms`, `search_entries` and `elimination_terms`.
+"""
+function DiscreteSymmetries(S::SymmetryDetection; options...)
+    unknown = setdiff(keys(options), GLOBALOPTIONS)
+    isempty(unknown) || throw(ArgumentError("Unknown options for global analysis: $(join(unknown, ", ")). Available options are $(join(GLOBALOPTIONS, ", "))."))
+    isempty(S.Raw) && return SymmetryDetection(S.Model, S.symmetries, S.discrete, S.absent, S.rank, S.rankstatus, :global, S.Raw)
+    spec = merge(S.Raw["spec"], ModelSpec(S.Model), Dict{String,Any}("mode" => :global, "global_options" => Dict{String,Any}(string(k) => v for (k, v) in options)))
+    SymmetryDetection(S.Model, _Detect(S.Model, spec), :global)
+end
+const GLOBALOPTIONS = (:order, :points, :memory, :experiments, :msolve_work, :msolve_terms, :search_entries, :elimination_terms)
+
+_DiscreteCount(Raw::AbstractDict) = get(something(get(Raw["info"], "discrete", nothing), Dict()), "count", nothing)
+
+function _Detect(M::StructuralModel, spec::Dict{String,Any})
+    Run(spec) = _Parse(CallPython(RJSON.detect_json, M, JSON.json(spec)))
+    (spec["mode"] === :global && !IsODE(M)) || return Run(spec)
+    # Global analysis of symident 0.19 fails for unobserved states and for known inputs in non-rational functions. Since the model is typically analytic,
+    # a single independent variable can equivalently be represented by the time.
+    G = merge(spec["g"], (; ydummy="dummystate"));    specs = [merge(spec, Dict{String,Any}("g" => G))]
+    if length(M.inputnames) == 1
+        push!(specs, merge(spec, Dict{String,Any}("g" => map(ex->replace(ex, r"\bw1\b" => string(TIME)), G), "known_inputs" => Symbol[])))
+    end
+    Res = nothing
+    for S in specs
+        Raw = try Run(S) catch E;   E isa ErrorException || rethrow();   continue   end
+        isnothing(_DiscreteCount(Raw)) || return Raw
+        Res = something(Res, Raw)
+    end
+    isnothing(Res) || return Res
+    @warn "Global analysis by symident failed for this model, only performing local analysis."
+    Run(merge(spec, Dict{String,Any}("mode" => :local)))
+end
+
+# Names in events are given by user, not by aliases
+function TranslateEvent(M::StructuralModel, E)
+    Vars = Dict{Symbol,Num}(name => SymVar(alias) for (alias, name) in AliasDict(M));    Vars[TIME] = SymVar(TIME)
+    Translate(x::Number) = SymidentString(x)
+    Translate(x::StringOrSymb) = SymidentString(EvalSymident(string(x), Vars))
+    D = Dict{String,Any}("method" => "replace")
+    for (key, val) in pairs(E)
+        if key === :var
+            i = val isa Integer ? val : findfirst(isequal(Symbol(val)), M.statenames)
+            isnothing(i) && throw(ArgumentError("Unknown state $val in event, available states are $(M.statenames)."))
+            D["var"] = "x$i"
+        else
+            D[string(key)] = key ∈ (:time, :value, :root) ? Translate(val) : val
+        end
+    end;    D
+end
+
+pnames(S::SymmetryDetection) = pnames(S.Model)
+
+Base.length(S::SymmetryDetection) = length(S.symmetries)
+Base.getindex(S::SymmetryDetection, i) = S.symmetries[i]
+Base.iterate(S::SymmetryDetection, args...) = iterate(S.symmetries, args...)
+Base.eltype(::Type{SymmetryDetection}) = Symmetry
+
+_UnprovenGlobal(S::SymmetryDetection) = isempty(S.Raw) || isnothing(_DiscreteCount(S.Raw))
+
+"""
+    IsIdentifiable(S::SymmetryDetection) -> Bool
+Whether the parameters are structurally identifiable. For `mode=:global`, this also requires that no other parameter configuration leads to the same predictions.
+Returns `missing` if this could not be decided.
+"""
+function IsIdentifiable(S::SymmetryDetection)
+    (!isempty(S.absent) || !isempty(S.symmetries) || S.Raw["rank"] < S.Raw["dim"]) && return false
+    S.mode === :local && return true
+    _UnprovenGlobal(S) && return missing
+    count = something(get(S.Raw["info"]["discrete"], "count_domain", nothing), _DiscreteCount(S.Raw))
+    # Other solutions might lie outside of the domain if there is no corresponding symmetry
+    count == 1 ? true : (isempty(S.discrete) ? missing : false)
+end
+
+"""
+    Generator(X::Symmetry, S::SymmetryDetection, θ::AbstractVector{<:Number}) -> Vector
+Evaluates the direction of the given symmetry at the parameter configuration `θ`.
+"""
+function Generator(X::Symmetry, S::SymmetryDetection, θ::AbstractVector{<:Number})
+    isnothing(X.ξ) && throw(ArgumentError("No closed form available for this symmetry."))
+    Vars = _Values(S.Model, θ);    Res = zeros(float(eltype(θ)), length(θ))
+    for (key, val) in something(get(X.Raw, "display", nothing), X.Raw["generator"])
+        Res[AliasIndex(key)] = EvalSymident(val, Vars)
+    end;    Res
+end
+"""
+    Generator(S::SymmetryDetection, θ::AbstractVector{<:Number}) -> Matrix
+Matrix whose columns contain the directions of all symmetries, which are known in closed form, evaluated at the parameter configuration `θ`.
+"""
+Generator(S::SymmetryDetection, θ::AbstractVector{<:Number}) = reduce(hcat, [Generator(X, S, θ) for X in S if !isnothing(X.ξ)]; init=zeros(float(eltype(θ)), length(θ), 0))
+
+function _Values(M::StructuralModel, θ::AbstractVector{<:Number})
+    length(θ) == length(M.pnames) || throw(DimensionMismatch("Expected $(length(M.pnames)) parameters, got $(length(θ))."))
+    Dict(Symbol(:p, i) => θ[i] for i in eachindex(θ))
+end
+
+"""
+    EquivalentParameters(S::SymmetryDetection, θ::AbstractVector{<:Number}) -> Vector{Vector}
+Images of the parameter configuration `θ` under all discrete symmetries, which lead to the same predictions and satisfy the positivity of the parameters. Requires `mode=:global`.
+"""
+function EquivalentParameters(S::SymmetryDetection, θ::AbstractVector{<:Number})
+    S.mode === :global || throw(ArgumentError("Discrete symmetries are only determined for mode=:global."))
+    Vars = _Values(S.Model, θ)
+    Images = map(S.discrete) do D
+        Res = float.(collect(θ))
+        for (key, val) in D.Raw["map"]
+            Res[AliasIndex(key)] = EvalSymident(val, Vars)
+        end;    Res
+    end
+    # Some symmetries only apply in parts of the parameter space
+    Pos = S.Model.positive isa Bool ? (S.Model.positive ? eachindex(θ) : Int[]) : AliasIndex.(S.Model.positive)
+    filter(X -> all(i -> X[i] > 0 || θ[i] ≤ 0, Pos), Images)
+end
+
+
+"""
+Reparametrization `θ = Embedding(ϑ)` in terms of fewer parameters `ϑ = InverseEmbedding(θ)`, see [`SymmetryReduction`](@ref).
+
+* `pnames`, `oldpnames`: names of `ϑ` and `θ`
+* `EmbeddingExpr`, `InverseEmbeddingExpr`: symbolic form of both functions
+* `remaining`: number of continuous symmetries which could not be eliminated
+"""
+struct Reparametrization
+    pnames::Vector{Symbol}
+    oldpnames::Vector{Symbol}
+    Embedding::Function
+    InverseEmbedding::Function
+    EmbeddingExpr::Vector{Num}
+    InverseEmbeddingExpr::Vector{Num}
+    remaining::Int
+    Raw::Dict{String,Any}
+end
+
+"""
+    SymmetryReduction(S::SymmetryDetection, values::AbstractVector{<:Number}=ones(length(pnames(S))); fixed=Symbol[], kwargs...) -> Reparametrization
+    SymmetryReduction(DM::AbstractDataModel, S::SymmetryDetection=SymmetryDetection(DM); kwargs...) -> AbstractDataModel
+Eliminates the continuous symmetries by a reparametrization `θ = Embedding(ϑ)` in terms of fewer, locally identifiable parameters `ϑ`.
+Parameters which do not occur in the model are also set to the respective component of `values`.
+
+Kwargs:
+* `fixed`: names or indices of parameters which are fixed to the respective component of `values` (or of the `MLE`) instead of being estimated.
+  This allows for choosing which parameter is removed, whereas the remaining parameters retain their meaning.
+* Other kwargs are passed on to symident.
+
+New parameters are named by their formula, e.g. `A0*s`. Only those which result from curved symmetries are called `q_1`, `q_2`, ... since their formulas are typically long.
+The formulas of all new parameters in terms of the original ones are contained in the field `InverseEmbeddingExpr`.
+"""
+function SymmetryReduction(S::SymmetryDetection, values::AbstractVector{<:Number}=ones(length(pnames(S))); fixed::AbstractVector=Symbol[], kwargs...)
+    M = S.Model;    n = length(M.pnames);    length(values) == n || throw(DimensionMismatch("Expected $n parameters, got $(length(values))."))
+    Args = Dict{String,Any}(string(k) => v for (k, v) in kwargs)
+    isempty(fixed) || (Args["fixed"] = ToAlias(M.pnames, fixed))
+    Raw = isempty(S.symmetries) ? Dict{String,Any}("trafo" => Dict{String,Any}(), "blocks" => [], "remaining" => [], "warnings" => []) :
+                _Parse(CallPython(RJSON.reduce_json, M, JSON.json(S.Raw), JSON.json(Args)))
+    for W in Raw["warnings"]
+        @warn "symident: " * InsertNames(W, AliasDict(M))
+    end
+    # Fixed parameters are treated as known by symident and might also occur in the new parameters
+    Known = Dict{Symbol,Any}(q => values[AliasIndex(q)] for q in ToAlias(M.pnames, fixed))
+    Trafo = Any[i ∈ S.absent ? values[i] : get(Known, Symbol(:p, i), ParseSymident(get(Raw["trafo"], "p$i", "p$i"))) for i in 1:n]
+    New = setdiff(unique(reduce(vcat, map(FreeSymbols, Trafo); init=Symbol[])), keys(Known))
+    Formulas = ParameterFormulas(Raw["blocks"], ParamVars(M))
+    NewExprs = Num[Formulas[q] for q in New];    NewNames = ParameterNames(New, NewExprs, Raw["blocks"], M.pnames)
+
+    ϑ = [SymVar("q$i") for i in eachindex(New)];    θ = [SymVar("p$i") for i in 1:n]
+    Insert(Vars) = Num[EvalSymident(T, merge(Known, Dict{Symbol,Any}(New .=> Vars))) for T in Trafo]
+    InvFormulas = ParameterFormulas(Raw["blocks"], Dict(Symbol(:p, i) => θ[i] for i in 1:n))
+    ToNew = Num[InvFormulas[q] for q in New]
+    Reparametrization(NewNames, M.pnames, _Build(Insert(ϑ), ϑ), _Build(ToNew, θ), Insert(SymVar.(NewNames)), NewExprs, length(Raw["remaining"]), Raw)
+end
+# Symmetries are eliminated block by block, where the formulas of each block refer to the parameters which result from the previous blocks.
+# Therefore, they must be composed to obtain the new parameters as functions of the original ones.
+function ParameterFormulas(Blocks::AbstractVector, Vars::AbstractDict{Symbol})
+    Res = Dict{Symbol,Any}(Vars)
+    for B in Blocks
+        New = Dict{Symbol,Any}(Symbol(k) => EvalSymident(v, Res) for (k, v) in something(get(B, "new_parameters", nothing), Dict()))
+        merge!(Res, New)
+        for (k, v) in something(get(B, "pins", nothing), Dict())
+            haskey(New, Symbol(k)) || (Res[Symbol(k)] = EvalSymident(v, Res))
+        end
+    end;    Res
+end
+# Formulas of parameters which result from curved symmetries are typically too long for names
+function ParameterNames(New::AbstractVector{Symbol}, Exprs::AbstractVector{Num}, Blocks::AbstractVector, oldpnames::AbstractVector{Symbol})
+    Curved = Set(Symbol(k) for B in Blocks if B["kind"] == "curved" for k in keys(something(get(B, "new_parameters", nothing), Dict())))
+    Names = Symbol.(ExprString.(Exprs));    i = 0
+    for j in eachindex(New)
+        (New[j] ∈ Curved && Names[j] ∉ oldpnames) || continue
+        i += 1;    while Symbol("q_$i") ∈ oldpnames   i += 1   end
+        Names[j] = Symbol("q_$i")
+    end;    Names
+end
+# Definitions of new parameters whose name differs from their formula
+Definitions(R::Reparametrization) = String["$name = $(ExprString(ex))" for (name, ex) in zip(R.pnames, R.InverseEmbeddingExpr) if string(name) != ExprString(ex)]
+
+function _Build(Exprs::Vector{Num}, Vars::Vector{Num})
+    F = Symbolics.build_function(Exprs, Vars; expression=Val{false})[1];    n = length(Vars)
+    # Generated code does not check bounds
+    θ::AbstractVector -> (length(θ) == n || throw(DimensionMismatch("Expected $n parameters, got $(length(θ)).")); F(θ))
+end
+
+pnames(R::Reparametrization) = R.pnames
+
+
+_Component(M::StructuralModel, X::Symmetry, i::Int) = "ξ($(M.pnames[i])) = " * (isnothing(X.ξ) ? "?" : ExprString(X.ξ[i]))
+function Base.show(io::IO, ::MIME"text/plain", S::SymmetryDetection)
+    M = S.Model;    dim = isempty(S.Raw) ? 0 : S.Raw["dim"]
+    print(io, "SymmetryDetection: rank $(S.rank) / $(dim + length(S.absent)) ($(S.rankstatus)), ")
+    nonid = length(S.symmetries) + length(S.absent)
+    print(io, nonid == 0 ? "locally identifiable" : "$nonid non-identifiable direction" * (nonid == 1 ? "" : "s"))
+    for X in S.symmetries
+        print(io, "\n  $(X.kind) ($(X.level)):  ", join((_Component(M, X, i) for i in X.support), ",  "))
+    end
+    isempty(S.absent) || print(io, "\n  not contained in model:  ", join(M.pnames[S.absent], ", "))
+    S.mode === :global && print(io, "\n", isempty(S.discrete) ? (_UnprovenGlobal(S) ? "  Global analysis inconclusive" : "  No discrete symmetries") : "  Discrete symmetries:")
+    for D in S.discrete
+        print(io, "\n    ($(D.level))  ", join(("$(M.pnames[i]) ↦ $(ExprString(D.map[i]))" for i in D.changes), ",  "))
+    end
+end
+Base.show(io::IO, S::SymmetryDetection) = print(io, "SymmetryDetection(rank $(S.rank), $(length(S.symmetries)) continuous and $(length(S.discrete)) discrete symmetries)")
+
+function Base.show(io::IO, ::MIME"text/plain", R::Reparametrization)
+    print(io, "Reparametrization from $(length(R.oldpnames)) to $(length(R.pnames)) parameters: ", join(R.pnames, ", "))
+    for i in eachindex(R.oldpnames)
+        (ex = ExprString(R.EmbeddingExpr[i]);  ex == string(R.oldpnames[i]) || print(io, "\n  $(R.oldpnames[i]) = $ex"))
+    end
+    Defs = Definitions(R);    isempty(Defs) || print(io, "\nwhere\n  ", join(Defs, "\n  "))
+    R.remaining > 0 && print(io, "\n  $(R.remaining) continuous symmetries could not be eliminated")
+end
+Base.show(io::IO, R::Reparametrization) = print(io, "Reparametrization($(length(R.oldpnames)) → $(length(R.pnames)) parameters)")
