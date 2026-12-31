@@ -79,6 +79,25 @@ for (K1, K2, A0, scale, names, θ, changes) in (
     @test y(E) ≈ y(θ) && !(E ≈ θ) && K1(E) ≈ K2(θ)
 end
 
+# Restriction to one side of discrete symmetry, which is specified in terms of the original parameters
+for (K1, K2, A0, scale, names, θ, branch) in (
+            (θ->θ[1], θ->θ[2], θ->θ[3], θ->1, ["k1","log(k2)","delta"], [1.0,2.0,3.0], "k1 < log(k2)"), # no continuous symmetry, name must not coincide
+            (θ->θ[1], θ->θ[2]/θ[3], θ->100*θ[4], θ->1/θ[3], ["ka","CL","V","F"], [1.0,5.0,25.0,0.8], "ka > CL/V")) # eliminated parameter occurs in branch
+    SB = SymmetryDetection(StructuralModel(Chain(K1, K2), (u,θ,t)->scale(θ)*u[2], θ->[A0(θ), 0.0]; pnames=names); mode=:global)
+    RB = SymmetryReduction(SB; branch);    ϑ = RB.InverseEmbedding(θ)
+    y(θ) = [scale(θ)*Bateman(t, K1(θ), K2(θ), A0(θ)) for t in 0.5:0.5:10]
+    @test length(RB.pnames) == SB.rank && RB.pnames[only(RB.positive)] == ("delta" ∈ names ? :delta_1 : :delta)
+    @test all(ϑ .> 0) && y(RB.Embedding(ϑ)) ≈ y(θ)
+    # Equivalent configuration is located on other side
+    @test only(RB.InverseEmbedding(only(EquivalentParameters(SB, θ)))[RB.positive]) < 0
+    @test_throws "does not separate" SymmetryReduction(SB; branch="$(names[1]) > $(names[3])")
+    @test_throws "must be an inequality" SymmetryReduction(SB; branch=names[1])
+end
+@test_throws "requires a global analysis" SymmetryReduction(SL; branch="k1 > log(k2)")
+# Names of new parameters which are formulas are put in brackets
+@test occursin("ka = (1 + delta) / (V / CL)", sprint(show, MIME("text/plain"), SymmetryReduction(SymmetryDetection(
+        StructuralModel(Chain(θ->θ[1], θ->θ[2]/θ[3]), (u,θ,t)->u[2]/θ[3], θ->[100*θ[4], 0.0]; pnames=["ka","CL","V","F"]); mode=:global); branch="ka > CL/V")))
+
 # Only parameters from curved symmetries receive short names, which must not coincide with existing ones
 RS = SymmetryReduction(SymmetryDetection(StructuralModel((x,θ)->θ[1]*θ[2]*(θ[3]+θ[4])*x + θ[5]*θ[1]; pnames=["a","q_1","c","d","e"])))
 @test Set(RS.pnames) == Set([:q_2, Symbol("a*e")]) && length(RS.InverseEmbeddingExpr) == 2

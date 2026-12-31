@@ -3,10 +3,15 @@
 """
     StructuralModel(rhs::Function, observe::Function, initial::Function; pnames::AbstractVector, kwargs...)
     StructuralModel(observe::Function; pnames::AbstractVector, xdim::Int=1, kwargs...)
+    StructuralModel(prob::ODEProblem, observe::Function, initial=prob.u0; pnames::AbstractVector, kwargs...)
 Symbolic representation of a model for the analysis of its structural identifiability via [`SymmetryDetection`](@ref).
 
 The first method describes the ODE model `u' = rhs(u,θ,t)` with `u(0) = initial(θ)` and observables `observe(u,θ,t)`.
 The second method describes a non-ODE model `y = observe(x,θ)`, which is assumed to be observed for generic values of `x`.
+
+The third method uses the right-hand side of an `ODEProblem`, which may also be in-place. The values of `prob.p` are treated as unknown, whereas the initial values `prob.u0` are treated as known,
+unless they are given as a function `initial(θ)`. If this function or `observe` depend on further parameters, their names must be appended to `pnames`, e.g. `["k1", "k2", "scale"]` where `prob.p` has two components.
+If `prob.p` is a `NamedTuple`, its names are used by default and `θ` is also a `NamedTuple`.
 
 All functions must be out-of-place and are evaluated with symbolic variables from `Symbolics.jl`.
 If `InformationGeometry.jl` is loaded, a `StructuralModel` can also be constructed from any `DataModel`, `ConditionGrid` or `ModelMap`.

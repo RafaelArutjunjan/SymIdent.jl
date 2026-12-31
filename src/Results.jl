@@ -280,6 +280,7 @@ Reparametrization `θ = Embedding(ϑ)` in terms of fewer parameters `ϑ = Invers
 
 * `pnames`, `oldpnames`: names of `ϑ` and `θ`
 * `EmbeddingExpr`, `InverseEmbeddingExpr`: symbolic form of both functions
+* `positive`: indices of components of `ϑ` which must be positive due to the choice of `branch`
 * `remaining`: number of continuous symmetries which could not be eliminated
 """
 struct Reparametrization
@@ -289,6 +290,7 @@ struct Reparametrization
     InverseEmbedding::Function
     EmbeddingExpr::Vector{Num}
     InverseEmbeddingExpr::Vector{Num}
+    positive::Vector{Int}
     remaining::Int
     Raw::Dict{String,Any}
 end
@@ -302,16 +304,19 @@ Parameters which do not occur in the model are also set to the respective compon
 Kwargs:
 * `fixed`: names or indices of parameters which are fixed to the respective component of `values` (or of the `MLE`) instead of being estimated.
   This allows for choosing which parameter is removed, whereas the remaining parameters retain their meaning.
+* `branch`: inequality such as `"k1 > k2"`, which also eliminates a discrete symmetry by restricting the parameters to one of its two sides. Requires the result of [`DiscreteSymmetries`](@ref).
+  The difference between both sides becomes a new parameter `delta`, which must be positive. If the `MLE` of a `DataModel` is located on the other side, it is replaced by the equivalent configuration.
 * Other kwargs are passed on to symident.
 
 New parameters are named by their formula, e.g. `A0*s`. Only those which result from curved symmetries are called `q_1`, `q_2`, ... since their formulas are typically long.
 The formulas of all new parameters in terms of the original ones are contained in the field `InverseEmbeddingExpr`.
 """
-function SymmetryReduction(S::SymmetryDetection, values::AbstractVector{<:Number}=ones(length(pnames(S))); fixed::AbstractVector=Symbol[], kwargs...)
+function SymmetryReduction(S::SymmetryDetection, values::AbstractVector{<:Number}=ones(length(pnames(S))); fixed::AbstractVector=Symbol[], branch::Union{Nothing,AbstractString}=nothing, kwargs...)
     M = S.Model;    n = length(M.pnames);    length(values) == n || throw(DimensionMismatch("Expected $n parameters, got $(length(values))."))
     Args = Dict{String,Any}(string(k) => v for (k, v) in kwargs)
     isempty(fixed) || (Args["fixed"] = ToAlias(M.pnames, fixed))
-    Raw = isempty(S.symmetries) ? Dict{String,Any}("trafo" => Dict{String,Any}(), "blocks" => [], "remaining" => [], "warnings" => []) :
+    isnothing(branch) || isempty(Args) || throw(ArgumentError("`branch` cannot be combined with other options. Known parameters can instead be specified via `fixed` in SymmetryDetection."))
+    Raw = !isnothing(branch) ? BranchReduction(S, branch) : isempty(S.symmetries) ? Dict{String,Any}("trafo" => Dict{String,Any}(), "blocks" => [], "remaining" => [], "warnings" => []) :
                 _Parse(CallPython(RJSON.reduce_json, M, S.Raw["json"], JSON.json(Args)))
     for W in Raw["warnings"]
         @warn "symident: " * InsertNames(W, AliasDict(M))
@@ -327,8 +332,36 @@ function SymmetryReduction(S::SymmetryDetection, values::AbstractVector{<:Number
     Insert(Vars) = Num[EvalSymident(T, merge(Known, Dict{Symbol,Any}(New .=> Vars))) for T in Trafo]
     InvFormulas = ParameterFormulas(Raw["blocks"], Dict(Symbol(:p, i) => θ[i] for i in 1:n))
     ToNew = Num[InvFormulas[q] for q in New]
-    Reparametrization(NewNames, M.pnames, _Build(Insert(ϑ), ϑ), _Build(ToNew, θ), Insert(SymVar.(NewNames)), NewExprs, length(Raw["remaining"]), Raw)
+    Reparametrization(NewNames, M.pnames, _Build(Insert(ϑ), ϑ), _Build(ToNew, θ), Insert(SymVar.(NewNames)), NewExprs, findall(isequal(BRANCHPARAM), New), length(Raw["remaining"]), Raw)
 end
+
+const BRANCHPARAM = :delta
+# Reduction where the discrete symmetry is also eliminated via an additional block
+function BranchReduction(S::SymmetryDetection, branch::AbstractString)
+    S.mode === :global || throw(ArgumentError("`branch` requires a global analysis, see DiscreteSymmetries."))
+    isempty(S.discrete) && throw(ArgumentError("`branch` requires a discrete symmetry."))
+    M = S.Model;    n = length(M.pnames);    Raw = _Parse(CallPython(SECTIONREDUCTION, M, S.Raw["json"]));    D = Raw["discrete"]
+    isempty(D["branches"]) && throw(ArgumentError("No reparametrization for the branches of the discrete symmetry available: " * InsertNames(string(get(D, "why", "unknown reason")), AliasDict(M))))
+    Blocks = [vcat(Raw["blocks"], Dict{String,Any}("kind" => "branch", "new_parameters" => B["new_parameters"], "pins" => B["solved"])) for B in D["branches"]]
+    # Sides are given by symident in terms of the reduced model but by user in terms of the original parameters, therefore compare them numerically
+    Side(Bl, θ) = ParameterFormulas(Bl, Dict{Symbol,Any}(Symbol(:p, i) => θ[i] for i in 1:n))[BRANCHPARAM]
+    ex = ParseSymident(ReplaceNames(branch, Dict(string(name) => "p$i" for (i, name) in enumerate(M.pnames))))
+    ex isa Expr && ex.head === :call && length(ex.args) == 3 && ex.args[1] ∈ (:<, :>) || throw(ArgumentError("`branch` must be an inequality such as \"k1 > k2\", got \"$branch\"."))
+    Diff(θ) = (Vars = Dict(Symbol(:p, i) => θ[i] for i in 1:n);  (ex.args[1] === :> ? 1 : -1) * (EvalSymident(ex.args[2], Vars) - EvalSymident(ex.args[3], Vars)))
+    ispos(i) = M.positive isa Bool ? M.positive : Symbol(:p, i) ∈ M.positive
+    Points = [[(z = 2sin(7.3i + 3.1i*j + j^2);  ispos(i) ? exp(z) : z) for i in 1:n] for j in 1:50]
+    k = findfirst(Bl -> all(θ -> sign(Diff(θ)) == sign(Side(Bl, θ)), Points), Blocks)
+    isnothing(k) && throw(ArgumentError("`branch` \"$branch\" does not separate both sides of the discrete symmetry, which are: " *
+        join(("\"" * ExprString(ParameterFormulas(Bl, ParamVars(M))[BRANCHPARAM]) * " > 0\"" for Bl in Blocks), ", ")))
+    isempty(D["branches"][k]["unproven"]) || @warn "symident: Claims of the branch are not proven: " * InsertNames(join(D["branches"][k]["unproven"], "; "), AliasDict(M))
+    merge(Raw, Dict{String,Any}("trafo" => D["branches"][k]["trafo"], "blocks" => Blocks[k], "warnings" => []))
+end
+# Simultaneous replacement of names, which might contain special characters
+function ReplaceNames(S::AbstractString, Names::AbstractDict{<:AbstractString,<:AbstractString})
+    Sorted = sort!(collect(keys(Names)); by=length, rev=true);    escape(s) = replace(s, r"([^\w\s])" => s"\\\1")
+    replace(S, Regex("(?<!\\w)(?:" * join(escape.(Sorted), "|") * ")(?!\\w)") => (s -> Names[s]))
+end
+
 # Symmetries are eliminated block by block, where the formulas of each block refer to the parameters which result from the previous blocks.
 # Therefore, they must be composed to obtain the new parameters as functions of the original ones.
 function ParameterFormulas(Blocks::AbstractVector, Vars::AbstractDict{Symbol})
@@ -349,7 +382,11 @@ function ParameterNames(New::AbstractVector{Symbol}, Exprs::AbstractVector{Num},
         (New[j] ∈ Curved && Names[j] ∉ oldpnames) || continue
         i += 1;    while Symbol("q_$i") ∈ oldpnames   i += 1   end
         Names[j] = Symbol("q_$i")
-    end;    Names
+    end
+    # Same name as in dMod2
+    j = findfirst(isequal(BRANCHPARAM), New)
+    isnothing(j) || (Names[j] = first(name for name in Iterators.flatten(((BRANCHPARAM,), (Symbol(BRANCHPARAM, "_", i) for i in Iterators.countfrom(1)))) if name ∉ oldpnames))
+    Names
 end
 # Definitions of new parameters whose name differs from their formula
 Definitions(R::Reparametrization) = String["$name = $(ExprString(ex))" for (name, ex) in zip(R.pnames, R.InverseEmbeddingExpr) if string(name) != ExprString(ex)]
@@ -381,9 +418,11 @@ end
 Base.show(io::IO, S::SymmetryDetection) = print(io, "SymmetryDetection(rank $(S.rank), $(length(S.symmetries)) continuous and $(length(S.discrete)) discrete symmetries)")
 
 function Base.show(io::IO, ::MIME"text/plain", R::Reparametrization)
+    # Names which are formulas must be distinguishable from the remaining expression
+    Brackets(ex) = Dict(SymVar(name) => SymVar("($name)") for name in R.pnames if occursin(r"[-+*/^\s]", string(name)) && !isequal(ex, SymVar(name)))
     print(io, "Reparametrization from $(length(R.oldpnames)) to $(length(R.pnames)) parameters: ", join(R.pnames, ", "))
     for i in eachindex(R.oldpnames)
-        (ex = ExprString(R.EmbeddingExpr[i]);  ex == string(R.oldpnames[i]) || print(io, "\n  $(R.oldpnames[i]) = $ex"))
+        (ex = ExprString(Symbolics.substitute(R.EmbeddingExpr[i], Brackets(R.EmbeddingExpr[i])));  ex == string(R.oldpnames[i]) || print(io, "\n  $(R.oldpnames[i]) = $ex"))
     end
     Defs = Definitions(R);    isempty(Defs) || print(io, "\nwhere\n  ", join(Defs, "\n  "))
     R.remaining > 0 && print(io, "\n  $(R.remaining) continuous symmetries could not be eliminated")

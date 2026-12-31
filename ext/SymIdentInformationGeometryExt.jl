@@ -7,6 +7,9 @@ using SymIdent: Definitions, Num, ModelBuilder, AddStates!, AddInputs!, AddDynam
 import SymIdent: StructuralModel, SymmetryDetection, SymmetryReduction
 
 
+# Both packages have their own function `pnames`
+InformationGeometry.pnames(X::Union{SymmetryDetection,Reparametrization,StructuralModel}) = string.(SymIdent.pnames(X))
+
 # Model might also be given as plain function
 _Model(DM::AbstractNonConditionGrid) = _Model(DM, Predictor(DM))
 _Model(DM::AbstractNonConditionGrid, M::ModelMap) = M
@@ -199,6 +202,7 @@ function _NewDomain(R::Reparametrization, Old::HyperCube, mle::AbstractVector; m
     end
     Bound(row, F, default) = (Finite = filter(isfinite, row);  length(Finite) < length(row) ? default : F(Finite))
     lower = [Bound(@view(New[i,:]), minimum, -maxval) for i in axes(New, 1)];    upper = [Bound(@view(New[i,:]), maximum, maxval) for i in axes(New, 1)]
+    lower[R.positive] .= max.(lower[R.positive], 0)
     HyperCube(min.(lower, mle), max.(upper, mle, nextfloat.(lower)))
 end
 
@@ -210,23 +214,32 @@ function _CheckReduction(DM::AbstractDataModel, New::AbstractDataModel, rtol::Re
 end
 
 function SymmetryReduction(DM::AbstractDataModel, S::SymmetryDetection=SymmetryDetection(DM); fixed::AbstractVector=Symbol[], SkipOptim::Bool=true, SkipTests::Bool=true, kwargs...)
-    R = SymmetryReduction(S, MLE(DM); fixed, kwargs...);    New = SymmetryReduction(DM, R; SkipOptim, SkipTests)
+    R = SymmetryReduction(S, MLE(DM); fixed, kwargs...);    start = MLE(DM)
+    if !_InBranch(R, start)
+        Equivalent = filter(θ -> _InBranch(R, θ), EquivalentParameters(S, start))
+        isempty(Equivalent) || (start = Equivalent[1])
+    end
+    New = SymmetryReduction(DM, R; start, SkipOptim, SkipTests)
     # Meaning of these names is not contained in the new DataModel
     Defs = Definitions(R);    isempty(Defs) || @info "New parameters:\n  " * join(Defs, "\n  ")
     New
 end
 
-function SymmetryReduction(CG::AbstractConditionGrid, R::Reparametrization; SkipOptim::Bool=true, SkipTests::Bool=true)
+_InBranch(R::Reparametrization, θ::AbstractVector) = isempty(R.positive) || all(>(0), R.InverseEmbedding(θ)[R.positive])
+_CheckBranch(R::Reparametrization, θ::AbstractVector) = _InBranch(R, θ) || throw(ArgumentError("Parameter configuration $θ is not contained in the chosen branch."))
+
+function SymmetryReduction(CG::AbstractConditionGrid, R::Reparametrization; start::AbstractVector=MLE(CG), SkipOptim::Bool=true, SkipTests::Bool=true)
     R.pnames == R.oldpnames && return CG
-    mle = R.InverseEmbedding(MLE(CG));    Dom = isnothing(Domain(CG)) ? nothing : _NewDomain(R, Domain(CG), mle)
+    _CheckBranch(R, start);    mle = R.InverseEmbedding(start);    Dom = isnothing(Domain(CG)) ? nothing : _NewDomain(R, Domain(CG), mle)
     _CheckReduction(CG, ModelEmbedding(CG, R.Embedding, mle; pnames=R.pnames, Domain=something(Dom, FullDomain(length(mle), 1e5)), SkipOptim, SkipTests))
 end
-function SymmetryReduction(DM::AbstractNonConditionGrid, R::Reparametrization; SkipOptim::Bool=true, SkipTests::Bool=true)
+function SymmetryReduction(DM::AbstractNonConditionGrid, R::Reparametrization; start::AbstractVector=MLE(DM), SkipOptim::Bool=true, SkipTests::Bool=true)
     R.pnames == R.oldpnames && return DM
+    _CheckBranch(R, start)
     # Model only receives the leading parameters, which are followed by the error parameters
     nold = length(R.oldpnames);    err = _ErrorParams(DM);    n = nold - length(err);    m = length(R.pnames) - length(err)
     err == n+1:nold && R.pnames[m+1:end] == R.oldpnames[n+1:end] || throw(ArgumentError("Symmetries which involve error parameters cannot be reduced automatically."))
-    mleold = MLE(DM);    mle = R.InverseEmbedding(mleold);    c = mle[m+1:end]
+    mleold = start;    mle = R.InverseEmbedding(mleold);    c = mle[m+1:end]
     Emb(θ::AbstractVector) = isempty(c) ? R.Embedding(θ) : R.Embedding([θ; c])[1:n]
     # Domain and names of the model usually already include the error parameters
     M = _Model(DM);    Old = Domain(M);    k = length(Old)

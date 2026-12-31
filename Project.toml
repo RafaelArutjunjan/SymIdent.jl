@@ -16,6 +16,7 @@ SciMLBase = "0bca4576-84f4-4d90-8ffe-ffa030f20462"
 
 [extensions]
 SymIdentInformationGeometryExt = ["InformationGeometry", "SciMLBase"]
+SymIdentSciMLBaseExt = "SciMLBase"
 
 [compat]
 CondaPkg = "0.2"

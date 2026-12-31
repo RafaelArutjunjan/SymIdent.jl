@@ -1,5 +1,7 @@
 # SymIdent.jl
 
+[![CI](https://github.com/RafaelArutjunjan/SymIdent.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/RafaelArutjunjan/SymIdent.jl/actions/workflows/CI.yml)
+
 Structural identifiability analysis in Julia via the Lie symmetries of a model, using the Python package [symident](https://github.com/dModverse/symident). The Python environment and [msolve](https://msolve.lip6.fr) are installed automatically.
 
 A model is structurally non-identifiable if its parameters can be changed without any effect on the predictions. `SymIdent.jl` determines the corresponding directions as closed formulas and can remove them via a reparametrization.
@@ -30,6 +32,7 @@ SymmetryDetection: rank 3 / 4 (proven), 1 non-identifiable direction
 * `DiscreteSymmetries(S)` adds the discrete symmetries to a result which was obtained without `mode=:global`.
 * `Generator(S, θ)` evaluates the non-identifiable directions, `EquivalentParameters(S, θ)` returns the other isolated solutions.
 * `SymmetryReduction(DM, S)` returns a new `DataModel` with parameters `k1, k2, A0*s`. `SymmetryReduction(DM, S; fixed=["s"])` instead fixes `s` to its current value.
+* `SymmetryReduction(DM, S; branch="k1 > k2")` also eliminates the discrete symmetry via the new parameter `delta = k1 - k2 > 0`, such that only one of the two equivalent optima remains.
 
 | Kwarg of `SymmetryDetection` | |
 |---|---|
@@ -51,7 +54,19 @@ S = SymmetryDetection(M);    R = SymmetryReduction(S)
 R.pnames, R.Embedding, R.InverseEmbedding
 ```
 
-All functions must be out-of-place, i.e. `f(u,p,t)` for an `ODEProblem` can be used directly. An in-place function `f!(du,u,p,t)` can be passed as `(u,θ,t)->(du = similar(u);  f!(du,u,θ,t);  du)`.
+These functions must be out-of-place. Alternatively, an existing `ODEProblem` can be used, irrespective of whether it is in-place:
+
+```julia
+using SciMLBase # or OrdinaryDiffEq
+
+f!(du,u,p,t) = (du[1] = -p[1]*u[1];  du[2] = p[1]*u[1] - p[2]*u[2];  nothing)
+prob = ODEProblem(f!, [1.0, 0.0], (0.0, 10.0), [0.7, 0.3])
+
+# Known initial values prob.u0
+StructuralModel(prob, (u,θ,t)->u[2]; pnames=["k1","k2"])
+# Unknown initial value and scale as additional parameters
+StructuralModel(prob, (u,θ,t)->θ[4]*u[2], θ->[θ[3], 0.0]; pnames=["k1","k2","A0","s"])
+```
 
 ### Example: Lotka-Volterra model where only the prey is observed
 
@@ -108,7 +123,22 @@ SymmetryDetection: rank 3 / 4 (proven), 1 non-identifiable direction
 EquivalentParameters(S, [1.0, 5.0, 25.0, 0.8]) # [[0.2, 5.0, 5.0, 0.8]]
 ```
 
-Both ambiguities are resolved by an additional intravenous dose:
+If absorption is known to be faster than elimination, both ambiguities can be removed from the model:
+
+```julia
+SymmetryReduction(S; branch="ka > CL/V")
+```
+```
+Reparametrization from 4 to 3 parameters: delta, V / CL, F / CL
+  ka = (1 + delta) / (V / CL)
+  CL = 1
+  V = V / CL
+  F = F / CL
+where
+  delta = -1 + (V*ka) / CL
+```
+
+Both ambiguities are also resolved by an additional intravenous dose:
 
 ```julia
 DiscreteSymmetries(SymmetryDetection(M; events=[(var="plasma", time=24, value=50, method="add")]))

@@ -21,6 +21,17 @@ Red = SymmetryReduction(DM, S)
 RedFix = SymmetryReduction(DM, S; fixed=["s"])
 @test pnames(RedFix) == ["k1","k2","A0"] && MLE(RedFix) ≈ θtrue[1:3] && IsIdentifiable(SymmetryDetection(RedFix))
 
+@test pnames(S) == pnames(DM) == pnames(S.Model) && pnames(SymmetryReduction(S)) == ["k1","k2","A0*s"]
+
+# Only one of both equivalent optima remains, where the MLE might be located on the other side
+RedL, RedR = (SymmetryReduction(DM, S; branch) for branch in ("k1 > k2", "k1 < k2"))
+@test MLE(RedL) ≈ [0.4,0.3,3.0] && pnames(RedL) == ["delta","k2","A0*s"]
+@test MLE(RedR) ≈ [0.3,0.4,7.0] && pnames(RedR) == ["k1","delta","A0*s"]
+for R in (RedL, RedR)
+    @test all(≥(0), Domain(R).L) && isapprox(loglikelihood(R, MLE(R)), loglikelihood(DM, MLE(DM)); rtol=1e-6)
+    @test IsIdentifiable(SymmetryDetection(R; mode=:global)) === true
+end
+
 # Transformed models
 SE = SymmetryDetection(ExpTransform(DM))
 @test SE.rank == 3 && SE[1].kind === :translation && SE.Model.positive == Symbol[]

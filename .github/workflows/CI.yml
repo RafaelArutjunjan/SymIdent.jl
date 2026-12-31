@@ -1,0 +1,46 @@
+name: CI
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+    tags: '*'
+  workflow_dispatch:
+permissions:
+  actions: write # allows julia-actions/cache to delete old caches
+  contents: read
+jobs:
+  test:
+    name: Julia ${{ matrix.version }} - ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - '1.10' # Minimum version supported by package
+          - '1'    # Latest stable release
+        os:
+          - ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: ${{ matrix.version }}
+      - uses: julia-actions/cache@v3
+      - name: Install package
+        # TODO: Remove InformationGeometry#master (and raise its compat entry) once a version > 1.34.2 is released, which embeds the Meta field of ODE models
+        run: |
+          using Pkg
+          Pkg.activate("ci"; shared=true)
+          Pkg.develop(path=pwd())
+          Pkg.add(url="https://github.com/RafaelArutjunjan/InformationGeometry.jl", rev="master")
+        shell: julia --color=yes {0}
+      - name: Run tests
+        run: |
+          using Pkg
+          Pkg.activate("ci"; shared=true)
+          Pkg.test("SymIdent")
+        shell: julia --color=yes {0}
