@@ -119,3 +119,52 @@ for (Mod, blocks) in ((StructuralModel(Binding, (u,θ,t)->θ[5]*u[3], θ->[θ[3]
         @test norm(R.InverseEmbedding(θ .+ 1e-5ξ) .- R.InverseEmbedding(θ .- 1e-5ξ)) < 1e-8*norm(ξ)
     end
 end
+
+# Identifiability of individual parameters
+@test IdentifiableParameters(SL) == [:k1, Symbol("log(k2)")] && isempty(IdentifiableParameters(SymmetryDetection(M; mode=:global)))
+@test IsIdentifiable(SL, "k1") === true && IsIdentifiable(SL, :s) === false && IsIdentifiable(SL, 3) === false
+@test IdentifiableParameters(S2) == [:c] && IsIdentifiable(S2, :unused) === false
+@test_throws ArgumentError IsIdentifiable(SL, "nonexistent")
+# b is determined uniquely although a is not
+SP = SymmetryDetection(StructuralModel((x,θ)->θ[1]^2*x + θ[2]; pnames=["a","b"], positive=false); mode=:global)
+@test IsIdentifiable(SP) === false && IsIdentifiable(SP, "a") === false && IsIdentifiable(SP, "b") === true
+# Exchange of rates does not affect the additional offset
+SE = SymmetryDetection(StructuralModel(rhs, (u,θ,t)->θ[3]*u[2] + θ[4], θ->[1, 0.0]; pnames=["k1","k2","s","c"]); mode=:global)
+@test IdentifiableParameters(SE) == [:c] && IsIdentifiable(SE, "s") === false
+# Exchange of rates also affects A0, whereas fixed parameters are known
+@test IdentifiableParameters(DiscreteSymmetries(SymmetryDetection(M; fixed=["s"]))) == [:s]
+
+# Names in options refer to the names of the user, also if these coincide with internal ones
+MN = StructuralModel((u,θ,t)->[-θ[2]*u[1]], (u,θ,t)->θ[1]*u[1], θ->[θ[3]]; pnames=["p2","p1","A0"], statenames=["x2"])
+@test IsIdentifiable(SymmetryDetection(MN; fixed=["p1"])) === false && IsIdentifiable(SymmetryDetection(MN; fixed=["p2"])) === true
+@test SymmetryDetection(MN; fixed=["p2"]).Model.fixed == [:p1] && SymmetryDetection(MN; positive=["p2"]).Model.positive == [:p1]
+@test SymmetryDetection(MN).Model.positive === true && SymmetryDetection(MN; positive=false).Model.positive === false
+@test_throws "Unknown parameter" SymmetryDetection(MN; fixed=["nonexistent"])
+@test_throws "Unknown options" SymmetryDetection(MN; parameters=["p1"])
+# Parameters fixed by the detection must not be estimated
+for (gauge, pn) in ((["p2"], [:p1, :A0]), (["A0"], [:p2, :p1]))
+    SG = SymmetryDetection(MN; gauge_preference=gauge);    RG = SymmetryReduction(SG, [2.,3,4])
+    @test length(SG) == 1 && RG.pnames == pn && RG.Embedding(RG.InverseEmbedding([2.,3,4])) == [2,3,4]
+end
+@test length(SymmetryReduction(SymmetryDetection(MN; gauge_preference="auto")).pnames) == 2
+SG = SymmetryDetection(StructuralModel(rhs, (u,θ,t)->θ[4]*u[2], θ->[θ[3], 0.0]; pnames=["k1", "k2", "A0", "s"]); gauge_preference=["A0"], mode=:global)
+RG = SymmetryReduction(SG, [3.,2,5,4]; branch="k1 > k2")
+@test RG.pnames == [:delta, :k2, :s] && RG.Embedding(RG.InverseEmbedding([3.,2,5,4])) ≈ [3,2,5,4] && only(EquivalentParameters(SG, [1.,2,3,4])) ≈ [2,1,3,2]
+# Resting value of state
+MC = StructuralModel((u,θ,t)->[θ[1] - θ[2]*u[1]], (u,θ,t)->θ[3]*u[1], θ->[θ[4]]; pnames=["kin","kout","s","x0"], statenames=["x2"])
+@test_throws "Unknown state" SymmetryDetection(MC; equilibrate=true, free_initial=["x1"])
+
+# Scalings are not sufficient to prove identifiability
+SS = SymmetryDetection(M; scalings_only=true)
+@test isnothing(SS.rank) && length(SS) == 1 && IsIdentifiable(SS) === false && IsIdentifiable(SS, "k1") === missing && IsIdentifiable(SS, "s") === false
+@test SymmetryReduction(SS).pnames == R.pnames && occursin("only scalings, 1 non-identifiable direction", sprint(show, MIME("text/plain"), SS))
+@test IsIdentifiable(SymmetryDetection(StructuralModel((x,θ)->(θ[1]+θ[2])*x; pnames=["a","b"]); scalings_only=true, fixed=["b"])) === missing
+@test_throws "scalings_only" SymmetryDetection(M; scalings_only=true, mode=:global)
+@test_throws "scalings_only" DiscreteSymmetries(SS)
+
+# No unknown parameters
+for mode in (:local, :global), M0 in (StructuralModel((u,θ,t)->[-u[1]], (u,θ,t)->u[1], θ->[1.0]; pnames=String[]),
+                                    StructuralModel((u,θ,t)->[-θ[1]*u[1]], (u,θ,t)->u[1], θ->[1.0]; pnames=["k"], fixed=["k"]))
+    S0 = SymmetryDetection(M0; mode)
+    @test IsIdentifiable(S0) === true && IdentifiableParameters(S0) == M0.pnames && isempty(S0) && occursin("locally identifiable", sprint(show, MIME("text/plain"), S0))
+end

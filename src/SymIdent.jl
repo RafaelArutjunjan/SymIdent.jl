@@ -15,6 +15,6 @@ include("Results.jl")
 
 export StructuralModel, SymmetryDetection, DiscreteSymmetries, SymmetryReduction
 export Symmetry, Reparametrization, DiscreteSymmetry
-export IsIdentifiable, Generator, EquivalentParameters
+export IsIdentifiable, IdentifiableParameters, Generator, EquivalentParameters
 
 end # module
